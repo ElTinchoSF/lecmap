@@ -29,6 +29,10 @@ beforeEach(() => {
   delete process.env.LLM_MODEL_MAIN;
   delete process.env.LLM_MODEL_BULK;
   delete process.env.LLM_BASE_URL;
+  delete process.env.RPM_WINDOW_MS;
+  // Por defecto el pacer RPM apagado: los tests que no lo estudian no deben
+  // esperar 60 s de ventana por compartir el mismo contador de llamadas.
+  process.env.GEMINI_RPM = '0';
 });
 
 afterEach(() => {
@@ -228,4 +232,84 @@ test('tier aplica también en groq (LLM_MODEL_MAIN/BULK sobre su proveedor)', as
   assert.equal(calls[0].body.model, 'groq/caro');
   assert.equal(calls[1].body.model, 'groq/barato');
   assert.equal(calls[0].body.max_completion_tokens, 10);
+  assert.equal(calls[1].body.max_completion_tokens, 10);
+});
+
+// --- Pacer RPM de Gemini (free tier: 15 req/min por modelo) -----------------
+// NO es un pacer de tokens: el muro que corta a LecMap es un CONTADOR de
+// pedidos por minuto. Un pacer de TPM no lo alcanzaría nunca porque cada
+// chunk son pocos miles de tokens y la ventana siempre tiene lugar.
+
+test('gemini: el pacer RPM espera cuando la ventana llena (techo configurable)', async () => {
+  process.env.LLM_PROVIDER = 'gemini';
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  process.env.GEMINI_RPM = '2';
+  process.env.RPM_WINDOW_MS = '300';
+  mockFetchOk();
+
+  // Espero a que envejezcan las llamadas de los tests anteriores en la
+  // ventana compartida del módulo, para medir sólo este bloque.
+  await new Promise((r) => setTimeout(r, 350));
+
+  const start = Date.now();
+  await llm.chat([{ role: 'user', content: 'a' }]);
+  await llm.chat([{ role: 'user', content: 'b' }]);
+  await llm.chat([{ role: 'user', content: 'c' }]);
+  const elapsed = Date.now() - start;
+
+  assert.equal(calls.length, 3, 'los tres pedidos deben salir');
+  assert.ok(
+    elapsed >= 250,
+    `el 3er pedido (techo 2/min) debía esperar la ventana; tardó ${elapsed} ms`,
+  );
+});
+
+test('gemini: 429 con retryDelay de Google espera ese tiempo y reintenta', async () => {
+  process.env.LLM_PROVIDER = 'gemini';
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  let attempt = 0;
+  globalThis.fetch = async (url, options) => {
+    attempt += 1;
+    calls.push({ url, options, body: JSON.parse(options.body) });
+    if (attempt === 1) {
+      return {
+        ok: false,
+        status: 429,
+        text: async () => JSON.stringify([
+          {
+            error: {
+              code: 429,
+              status: 'RESOURCE_EXHAUSTED',
+              details: [{ retryDelay: '0.3s' }],
+            },
+          },
+        ]),
+      };
+    }
+    return { ok: true, json: async () => ({ choices: [{ message: { content: 'ok-tras-retry' } }] }) };
+  };
+
+  const start = Date.now();
+  const out = await llm.chat([{ role: 'user', content: 'hola' }]);
+  const elapsed = Date.now() - start;
+
+  assert.equal(out, 'ok-tras-retry');
+  assert.equal(calls.length, 2, 'debe reintentar una vez tras esperar');
+  assert.ok(elapsed >= 250, `debe honrar el retryDelay de Google; esperó ${elapsed} ms`);
+});
+
+test('gemini: 429 sin retryDelay se propaga sin reintentar (sin esperas ciegas)', async () => {
+  process.env.LLM_PROVIDER = 'gemini';
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return {
+      ok: false,
+      status: 429,
+      text: async () => 'rate limited, sin delay declarado',
+    };
+  };
+
+  await assert.rejects(() => llm.chat([{ role: 'user', content: 'hola' }]), /429/);
+  assert.equal(calls.length, 1, 'sin retryDelay no hay con qué esperar: un solo intento');
 });

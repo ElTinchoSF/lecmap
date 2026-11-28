@@ -137,6 +137,17 @@ export function parseChunkText(raw) {
   return { summary, points: points.filter(Boolean) };
 }
 
+// ¿Hay que partir el bloque y reintentar más chico?
+// El 429 NUNCA: es rate limit, no tamaño. Partir manda pedidos extra dentro
+// de la MISMA ventana de un minuto (hasta 2^depth en segundos) y empeora el
+// muro de 15 req/min que lo causó — el retry del 429 lo hace llm.chat
+// esperando el retryDelay que Google declara en la respuesta.
+export function shouldSplitChunk(message, chunkLength, depth = 0) {
+  if (depth >= 3) return false;
+  if (chunkLength <= 4000) return false;
+  return /413|demasiado grande/i.test(String(message || ''));
+}
+
 // Condensación jerárquica: debe preservar los marcadores de consignas.
 export const MERGE_SYSTEM_PROMPT =
   'Sos un asistente que condensa resúmenes de fragmentos de una clase. Reescribí un texto compacto '

@@ -29,6 +29,8 @@ Crear `.env` en este directorio (no se commitea). Generar secrets con `openssl r
 | `LLM_MODEL_MAIN` | no | Modelo del tier **calidad**: sólo el call final del resumen |
 | `LLM_MODEL_BULK` | no | Modelo del tier **volumen**: chunks, condensado, mindmap y preguntas |
 | `LLM_PROVIDER` | no | Override explícito: `gemini` \| `groq` |
+| `GEMINI_RPM` | no | Default `15` — techo de **pedidos por minuto** de Gemini free tier. El pacer de ventana espera antes de mandar el que sigue (no rechaza). `0` desactiva el pacer |
+| `RPM_WINDOW_MS` | no | Default `60000` — ancho de la ventana del pacer RPM (existe para los tests) |
 | `WHISPER_MODEL` | no | Default `small` (S4). Si la VM se queda sin RAM, bajar a `base` |
 | `CORS_ORIGINS` | no | Default: `https://lecmap.app,https://www.lecmap.app,https://eltinchosf.github.io` |
 | `QUOTA_AUDIO_SECONDS_PER_DAY` | no | Default `7200` (2 h, S1) |

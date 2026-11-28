@@ -40,6 +40,58 @@ async function paceGroq(messages, maxTokens) {
   }
 }
 
+// --- Pacer RPM (Gemini free tier) -------------------------------------------
+// Google no corta por tokens sino por CONTAR pedidos: el error real de
+// LecMap es quotaId GenerateRequestsPerMinute...FreeTier, quotaValue 15.
+// Un pacer de TPM no lo alcanzaría NUNCA: cada chunk son pocos miles de
+// tokens, la ventana siempre tiene lugar y se mandan los 15 seguidos.
+const rpmWindow = [];
+
+/**
+ * Ventana deslizante de pedidos por minuto (no de tokens). Reserva el lugar
+ * ANTES de mandar: si el chequeo esperase adentro, varios calls concurrentes
+ * entrarían juntos y revientan igual. `GEMINI_RPM <= 0` desactiva el pacer.
+ */
+async function paceRpm() {
+  const limit = Number(process.env.GEMINI_RPM ?? 15);
+  if (!(limit > 0)) return;
+  const windowMs = Number(process.env.RPM_WINDOW_MS || 60_000);
+  for (;;) {
+    const now = Date.now();
+    while (rpmWindow.length && now - rpmWindow[0] >= windowMs) rpmWindow.shift();
+    if (rpmWindow.length < limit) {
+      rpmWindow.push(now);
+      return;
+    }
+    await sleep(Math.max(windowMs - (now - rpmWindow[0]) + 50, 50));
+  }
+}
+
+// Hasta 2 reintentos con delay declarado: con esperas de ~38 s un `chat()`
+// de ask no se pasa de ~80 s y el runner de jobs (backoff 1/2/3 min) queda
+// como segunda red de seguridad. Nunca esperamos a ciegas: sin retryDelay,
+// afuera — quien decide reintentar es el runner.
+const RETRY_AFTER_ATTEMPTS = 2;
+const RETRY_DELAY_CAP_MS = 45_000;
+
+/**
+ * Cuánto esperar tras un 429. Google lo dice exacto en RetryInfo.retryDelay
+ * ("38.779069383s", dentro del cuerpo) o en el header Retry-After (segundos).
+ * Devuelve 0 cuando no hay con qué esperar.
+ */
+function retryDelayMs(res, bodyText) {
+  const header = res.headers?.get?.('retry-after');
+  const headerSec = Number(header);
+  if (header && Number.isFinite(headerSec) && headerSec > 0) {
+    return Math.min(headerSec * 1000, RETRY_DELAY_CAP_MS);
+  }
+  const m = /"retryDelay"\s*:\s*"?([0-9]+(?:\.[0-9]+)?)s?/.exec(String(bodyText || ''));
+  if (!m) return 0;
+  // Piso de 250 ms: un delay chico no nos sirve si de todos modos no entra
+  // en la ventana; techo de 45 s para no colgar el request de preguntas.
+  return Math.min(Math.max(Number(m[1]) * 1000, 250), RETRY_DELAY_CAP_MS);
+}
+
 /**
  * Elige el modelo según el tier del call.
  *
@@ -131,7 +183,6 @@ export function llmInfo() {
  */
 export async function chat(messages, { json = false, maxTokens = 3000, tier = 'default' } = {}) {
   const p = resolveProvider(tier);
-  if (p.paced) await paceGroq(messages, maxTokens);
 
   const body = {
     model: p.model,
@@ -145,23 +196,39 @@ export async function chat(messages, { json = false, maxTokens = 3000, tier = 'd
   };
 
   const timeoutMs = Number(process.env.LLM_TIMEOUT_MS || 150_000);
-  let res;
-  try {
-    res = await fetch(`${p.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${p.key}` },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (e) {
-    const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
-    const err = new Error(
-      timedOut ? `AI chat: timeout tras ${timeoutMs} ms` : `AI chat: ${e.message}`,
-    );
-    err.upstream = true;
-    throw err;
+  for (let attempt = 0; ; attempt++) {
+    // El pacer corre en cada intento: un retry también es un pedido y consume
+    // lugar de la misma ventana de un minuto.
+    if (p.paced) await paceGroq(messages, maxTokens);
+    if (p.name === 'gemini') await paceRpm();
+
+    let res;
+    try {
+      res = await fetch(`${p.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${p.key}` },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (e) {
+      const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+      const err = new Error(
+        timedOut ? `AI chat: timeout tras ${timeoutMs} ms` : `AI chat: ${e.message}`,
+      );
+      err.upstream = true;
+      throw err;
+    }
+    if (res.ok) {
+      const j = await res.json();
+      return j.choices[0].message.content;
+    }
+    const bodyText = await res.text();
+    const waitMs = res.status === 429 ? retryDelayMs(res, bodyText) : 0;
+    if (waitMs > 0 && attempt < RETRY_AFTER_ATTEMPTS) {
+      // El proveedor nos dijo cuánto esperar: esperamos y volvemos a mandar.
+      await sleep(waitMs);
+      continue;
+    }
+    throw new Error(`AI chat error: ${res.status} ${bodyText}`);
   }
-  if (!res.ok) throw new Error(`AI chat error: ${res.status} ${await res.text()}`);
-  const j = await res.json();
-  return j.choices[0].message.content;
 }

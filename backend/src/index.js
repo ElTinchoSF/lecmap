@@ -31,7 +31,7 @@ import { chat, llmAvailable, llmInfo } from './llm.js';
 import { assertQuota, resolveDurationSeconds, withQuotaLock } from './quota.js';
 import { checkRateLimit } from './ratelimit.js';
 import { removeAudioFile, cleanupOrphanAudio, defaultUploadsDir } from './cleanup.js';
-import { targetSummarySentences, transcriptDurationSeconds, condenseToFit, summarySystemPrompt, extractSummaryText, parseChunkText, CHUNK_SYSTEM_PROMPT, MERGE_SYSTEM_PROMPT } from './summary.js';
+import { targetSummarySentences, transcriptDurationSeconds, condenseToFit, summarySystemPrompt, extractSummaryText, parseChunkText, shouldSplitChunk, CHUNK_SYSTEM_PROMPT, MERGE_SYSTEM_PROMPT } from './summary.js';
 import { normalizeMindmap, mindmapSystemPrompt } from './mindmap.js';
 import { upstreamAgent, upstreamFetch, FormData } from './net.js';
 import { registerAdminRoutes } from './admin.js';
@@ -627,7 +627,9 @@ async function summarizeChunkSafe(chunk, index, total, depth = 0) {
   try {
     return [await summarizeChunk(chunk, index, total)];
   } catch (e) {
-    if (depth < 3 && /413|429|demasiado grande/i.test(e.message) && chunk.length > 4000) {
+    // OJO: el 429 queda FUERA (ver shouldSplitChunk) — partir por rate limit
+    // multiplica pedidos en la misma ventana y empeora el muro de 15 req/min.
+    if (shouldSplitChunk(e.message, chunk.length, depth)) {
       const mid = chunk.lastIndexOf('\n', Math.floor(chunk.length / 2));
       const cut = mid > 1500 ? mid : Math.floor(chunk.length / 2);
       console.warn(`[summarize] bloque ${index + 1} demasiado grande; lo divido (nivel ${depth + 1})`);

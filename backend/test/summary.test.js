@@ -10,6 +10,7 @@ import {
   CHUNK_SYSTEM_PROMPT,
   MERGE_SYSTEM_PROMPT,
   parseChunkText,
+  shouldSplitChunk,
 } from '../src/summary.js';
 
 test('targetSummarySentences aplica el piso de 6 frases', () => {
@@ -189,4 +190,29 @@ test('S3 guard: prompts no tratan el label de hablante como rol (docente/alumno)
     assert.match(p, /no.*(infieras|asumas|asuma|interpretes|deduzcas).*rol|arbitrario/i,
       'los prompts deben declarar que el label de hablante no es un rol');
   }
+});
+
+// --- Decisión de split ante error del LLM -----------------------------------
+// El 429 es RATE LIMIT, no tamaño: partir el bloque manda 2 pedidos extra
+// dentro de la MISMA ventana de 60 s (hasta 2^depth en segundos) y empeora el
+// muro de 15 req/min que lo causó. Partir sólo sirve si el payload es enorme.
+
+const RATE_LIMIT_MSG =
+  'AI chat error: 429 [{"error":{"code":429,"status":"RESOURCE_EXHAUSTED",'
+  + '"details":[{"retryDelay":"38.779069383s"}]}}]';
+
+test('shouldSplitChunk NO parte ante 429: partir agrava el rate limit', () => {
+  assert.equal(shouldSplitChunk(RATE_LIMIT_MSG, 9000), false);
+  assert.equal(shouldSplitChunk(RATE_LIMIT_MSG, 9000, 0), false);
+  assert.equal(shouldSplitChunk(RATE_LIMIT_MSG, 50_000, 2), false);
+});
+
+test('shouldSplitChunk parte cuando el payload sí es demasiado grande', () => {
+  assert.equal(shouldSplitChunk('AI chat error: 413 Payload Too Large', 9000), true);
+  assert.equal(shouldSplitChunk('Pedido demasiado grande (23000 tokens)', 9000), true);
+});
+
+test('shouldSplitChunk no parte bloques chicos ni pasa del depth máximo', () => {
+  assert.equal(shouldSplitChunk('AI chat error: 413 Payload Too Large', 3000), false);
+  assert.equal(shouldSplitChunk('AI chat error: 413 Payload Too Large', 9000, 3), false);
 });
