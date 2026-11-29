@@ -21,6 +21,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import com.google.gson.JsonParser
 import retrofit2.HttpException
 import java.io.File
+import java.io.IOException
 
 // Estados del servidor que indican que el trabajo sigue en curso; cualquier
 // otro estado (ready, error, …) es terminal y cierra el banner de espera.
@@ -586,8 +587,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
       error = null
       var local = rec.localId?.let { store.get(it) }
         ?: rec.serverId?.let { store.findByServerId(it) }
+      var serverId = rec.serverId ?: local?.serverId
       try {
-        var serverId = rec.serverId ?: local?.serverId
         var current = rec
 
         if (serverId == null) {
@@ -650,8 +651,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
       } catch (e: Exception) {
         if (!handleGone(e)) {
-          error = friendly(e)
-          local?.let { store.setStatus(it.localId, "error", friendly(e)) }
+          val msg = friendly(e)
+          val l = local
+          if (l != null && shouldPersistAnalyzeError(serverId)) {
+            // La card se limpia sola en el próximo sync (updateFromServer).
+            store.setStatus(l.localId, "error", msg)
+          } else {
+            // Sin serverId nadie limpia la card: solo banner transitorio
+            // (además evita duplicar el mismo mensaje en banner + card).
+            error = msg
+          }
           refresh()
         }
       } finally {
@@ -774,9 +783,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
   private suspend fun awaitSummary(serverId: String): RecordingDto = withContext(Dispatchers.IO) {
     val deadline = System.currentTimeMillis() + 12 * 60_000
+    var lastNetworkError: IOException? = null
     while (System.currentTimeMillis() < deadline) {
       delay(2500)
-      val d = api.get(serverId)
+      val d = try {
+        api.get(serverId)
+      } catch (io: IOException) {
+        // Un blip de red no aborta el polling: reintenta hasta el deadline
+        // en vez de tirar abajo todo el análisis.
+        lastNetworkError = io
+        continue
+      }
+      lastNetworkError = null
       if (d.status == "error") throw IllegalStateException(d.error ?: "No se pudo resumir")
       // Estado terminal: devuelve aunque el resumen VIEJO ya estuviera presente.
       // Antes se volvía apenas summary no estuviera vacío, así que con una nota
@@ -784,7 +802,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
       // "summarizing" y el banner quedaba pegado para siempre.
       if (!isServerProcessing(d.status)) return@withContext d
     }
-    throw IllegalStateException("El resumen está tardando demasiado. Probá de nuevo en unos minutos.")
+    throw lastNetworkError
+      ?: IllegalStateException("El resumen está tardando demasiado. Probá de nuevo en unos minutos.")
   }
 
   /**
@@ -793,13 +812,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
    */
   private suspend fun awaitTranscribe(serverId: String): RecordingDto = withContext(Dispatchers.IO) {
     val deadline = System.currentTimeMillis() + 90 * 60_000
+    var lastNetworkError: IOException? = null
     while (System.currentTimeMillis() < deadline) {
       delay(3000)
-      val d = api.get(serverId)
+      val d = try {
+        api.get(serverId)
+      } catch (io: IOException) {
+        // Un blip de red no aborta 90 min de polling: reintenta hasta el deadline.
+        lastNetworkError = io
+        continue
+      }
+      lastNetworkError = null
       if (d.status == "error") throw IllegalStateException(d.error ?: "No se pudo transcribir")
       if (!d.transcript.isNullOrEmpty()) return@withContext d
     }
-    throw IllegalStateException("La transcripción está tardando demasiado. Revisá la nota más tarde.")
+    throw lastNetworkError
+      ?: IllegalStateException("La transcripción está tardando demasiado. Revisá la nota más tarde.")
   }
 
   private fun merge(locals: List<LocalNote>, server: List<RecordingDto>): List<RecordingDto> {
@@ -858,24 +886,41 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     return false
   }
 
-  /**
-   * Mensaje `error` del cuerpo JSON del server. Cubre el 429 de cuota de
-   * audio diaria (S1) y el de rate limit (S7): sin esto el usuario solo ve
-   * "HTTP 429 Client Error" y no entiende qué pasó.
-   */
-  private fun serverErrorMessage(e: HttpException): String? = try {
-    val raw = e.response()?.errorBody()?.string()
-    if (raw.isNullOrBlank()) null
-    else JsonParser.parseString(raw).asJsonObject
-      .get("error")?.takeIf { it.isJsonPrimitive }?.asString
-  } catch (parse: Exception) {
-    null
-  }
-
-  private fun friendly(e: Exception): String =
-    if (e is HttpException && e.code() == 401)
-      "Sesión expirada. Volvé a iniciar sesión."
-    else if (e is HttpException && e.code() == 429)
-      serverErrorMessage(e) ?: "Demasiadas solicitudes. Esperá un momento y volvé a intentarlo."
-    else e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
 }
+
+/**
+ * Mensaje `error` del cuerpo JSON del server. Cubre el 429 de cuota de
+ * audio diaria (S1) y el de rate limit (S7): sin esto el usuario solo ve
+ * "HTTP 429 Client Error" y no entiende qué pasó.
+ */
+private fun serverErrorMessage(e: HttpException): String? = try {
+  val raw = e.response()?.errorBody()?.string()
+  if (raw.isNullOrBlank()) null
+  else JsonParser.parseString(raw).asJsonObject
+    .get("error")?.takeIf { it.isJsonPrimitive }?.asString
+} catch (parse: Exception) {
+  null
+}
+
+fun friendly(e: Exception): String =
+  if (e is HttpException && e.code() == 401)
+    "Sesión expirada. Volvé a iniciar sesión."
+  else if (e is HttpException && e.code() == 429)
+    serverErrorMessage(e) ?: "Demasiadas solicitudes. Esperá un momento y volvé a intentarlo."
+  // Fallos de red: el sistema tira mensajes crudos en inglés
+  // ("Unable to resolve host ...") que el usuario no entiende.
+  else if (e is java.net.UnknownHostException)
+    "Sin conexión a internet. Revisá tu red y volvé a intentarlo."
+  else if (e is java.net.SocketTimeoutException)
+    "El servidor tardó en responder. Volvé a intentarlo en unos minutos."
+  else if (e is java.io.IOException)
+    "No se pudo conectar con el servidor. Revisá tu conexión y volvé a intentarlo."
+  else e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+
+/**
+ * El error de `analyze` se persiste en la card SOLO si la nota ya existe en
+ * el servidor (tiene serverId): así `updateFromServer` puede limpiarlo en el
+ * próximo sync. Sin serverId el fallo es previo a la subida y quedaría
+ * pegado para siempre (nadie lo limpia), así que va solo al banner.
+ */
+fun shouldPersistAnalyzeError(serverId: String?): Boolean = serverId != null
