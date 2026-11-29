@@ -1,5 +1,6 @@
 // Normalización y prompt del mindmap (formato v2 con secciones multi-layout).
 // Extraído de index.js para poder testear la normalización sin arrancar Fastify.
+import { chat } from './llm.js';
 
 const str = (v) => (v === undefined || v === null ? '' : String(v).trim());
 const strList = (v) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
@@ -268,6 +269,77 @@ function mindmapSystemPrompt(template) {
     + 'Reglas de contenido: label/term/label de paso/evento/etiqueta corto (2 a 5 palabras); detail o definition una o dos frases con el contenido real de la transcripción; points/effects/solutions viñetas concretas (datos, sub-ideas, fórmulas, ejemplos); para comparison, cada item con sus values en el mismo orden que dimensions; para timeline usá "date" con el año, década o momento mencionado. '
     + 'Organizá por relación de ideas; solo usá orden cronológico cuando elijas "timeline" o "steps". No menciones minutos de la grabación. '
     + 'No repitas ideas y no inventes contenido ausente.';
+}
+
+// --- Generación con reintento del SOLO este call -----------------------------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Extrae JSON aunque el modelo lo envuelva en ```json ... ```
+function parseJsonLoose(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    const match = String(text).match(/\{[\s\S]*\}/);
+    if (match) return JSON.parse(match[0]);
+    throw new Error('La IA no devolvió JSON válido');
+  }
+}
+
+// Como parseJsonLoose, pero atribuye el fallo al call que lo produjo y
+// conserva el inicio del raw para diagnosticar en logs y en el estado error.
+function parseJsonLooseCtx(text, ctx) {
+  try {
+    return parseJsonLoose(text);
+  } catch (e) {
+    const head = String(text || '').slice(0, 160).replace(/\s+/g, ' ');
+    throw new Error(`${ctx}: ${e.message} — raw: "${head}"`);
+  }
+}
+
+// json en el primer intento; si vuelve roto, el reintento va en texto plano
+// (parseJsonLoose rescata el JSON de los fences markdown).
+async function defaultMindmapCall(messages, attempt) {
+  return chat(messages, { json: attempt === 0, maxTokens: 16_000 });
+}
+
+/**
+ * Genera el mindmap reintentando SÓLO este call.
+ *
+ * Un JSON roto no debe repetir el pipeline entero (bloques + condensado +
+ * resumen): cuesta cuota de Gemini y minutos. El reintento vive acá; el
+ * runner de jobs sigue siendo la red de seguridad para 413/429/timeout,
+ * que se propagan de inmediato porque reintentarlos acá no cambia nada.
+ */
+export async function generateMindmap(messages, {
+  call = defaultMindmapCall,
+  attempts = 3,
+  pauseMs = 1500,
+  ctx = 'JSON del mindmap inválido',
+} = {}) {
+  let lastErr;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0) await sleep(pauseMs);
+    let raw;
+    try {
+      raw = await call(messages, attempt);
+    } catch (e) {
+      if (/413|429|demasiado grande|timeout/i.test(e.message)) throw e;
+      lastErr = e;
+      console.warn('[mindmap] call falló, reintento:', e.message.slice(0, 140));
+      continue;
+    }
+    try {
+      const parsed = parseJsonLooseCtx(raw, ctx);
+      const mindmap = normalizeMindmap(parsed.mindmap);
+      if (!mindmap) throw new Error('La IA no devolvió un mapa de ideas válido');
+      return mindmap;
+    } catch (e) {
+      lastErr = e;
+      console.warn(`[mindmap] salida inválida (intento ${attempt + 1}/${attempts}):`, e.message.slice(0, 140));
+    }
+  }
+  throw lastErr;
 }
 
 export { normalizeMindmap, mindmapSystemPrompt, ALL_LAYOUTS };

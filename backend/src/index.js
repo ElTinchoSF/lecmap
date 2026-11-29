@@ -32,7 +32,7 @@ import { assertQuota, resolveDurationSeconds, withQuotaLock } from './quota.js';
 import { checkRateLimit } from './ratelimit.js';
 import { removeAudioFile, cleanupOrphanAudio, defaultUploadsDir } from './cleanup.js';
 import { targetSummarySentences, transcriptDurationSeconds, condenseToFit, summarySystemPrompt, extractSummaryText, parseChunkText, shouldSplitChunk, CHUNK_SYSTEM_PROMPT, MERGE_SYSTEM_PROMPT } from './summary.js';
-import { normalizeMindmap, mindmapSystemPrompt } from './mindmap.js';
+import { generateMindmap, mindmapSystemPrompt } from './mindmap.js';
 import { upstreamAgent, upstreamFetch, FormData } from './net.js';
 import { registerAdminRoutes } from './admin.js';
 
@@ -213,28 +213,6 @@ async function openaiTranscribe(filePath) {
     throw err;
   }
   return await res.json();
-}
-
-// Extrae JSON aunque el modelo lo envuelva en ```json ... ```
-function parseJsonLoose(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    const match = String(text).match(/\{[\s\S]*\}/);
-    if (match) return JSON.parse(match[0]);
-    throw new Error('La IA no devolvió JSON válido');
-  }
-}
-
-// Como parseJsonLoose, pero atribuye el fallo al call que lo produjo y
-// conserva el inicio del raw para diagnosticar en logs y en el estado error.
-function parseJsonLooseCtx(text, ctx) {
-  try {
-    return parseJsonLoose(text);
-  } catch (e) {
-    const head = String(text || '').slice(0, 160).replace(/\s+/g, ' ');
-    throw new Error(`${ctx}: ${e.message} — raw: "${head}"`);
-  }
 }
 
 app.get('/health', async () => ({
@@ -713,26 +691,14 @@ async function runSummaryJob(id, userId, template) {
   const summaryText = extractSummaryText(rawSummary);
   if (!summaryText) throw new Error('La IA no devolvió un resumen válido');
 
-  // Call B: mindmap solo.
+  // Call B: mindmap solo. Reintenta SÓLO este call (ver generateMindmap):
+  // un JSON roto no debe repetir los bloques + condensado + resumen, que ya
+  // salieron bien y costaron cuota.
   const messages = [
     { role: 'system', content: mindmapSystemPrompt(template) },
     { role: 'user', content: material },
   ];
-
-  let raw;
-  try {
-    raw = await chat(messages, { json: true, maxTokens: 16_000 });
-  } catch (e) {
-    // 413/429: reintentar con menos texto ayuda. Timeout: el reintento solo
-    // duplica la espera, así que se propaga al runner (reintentos con backoff).
-    if (/413|429|demasiado grande|timeout/i.test(e.message)) throw e;
-    console.warn('[summarize] JSON del mindmap falló, reintento simple:', e.message.slice(0, 140));
-    raw = await chat(messages, { json: false, maxTokens: 16_000 });
-  }
-
-  const parsed = parseJsonLooseCtx(raw, 'JSON del mindmap inválido');
-  const mindmap = normalizeMindmap(parsed.mindmap);
-  if (!mindmap) throw new Error('La IA no devolvió un mapa de ideas válido');
+  const mindmap = await generateMindmap(messages);
   await saveSummary(id, userId, summaryText, mindmap);
   console.log(`[summarize] ${id} listo (${chunks.length} bloque/s)`);
 }

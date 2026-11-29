@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeMindmap, mindmapSystemPrompt } from '../src/mindmap.js';
+import { normalizeMindmap, mindmapSystemPrompt, generateMindmap } from '../src/mindmap.js';
 
 // --- Formato v2: mindmap.sections[] con layout propio por tema central ---
 
@@ -143,7 +143,84 @@ test('mindmapSystemPrompt etiqueta ejemplos y arma Trabajos y consignas', () => 
 
 test('S3 guard: mindmapSystemPrompt no trata el label de hablante como rol', () => {
   const p = mindmapSystemPrompt('general');
-  assert.match(p, /hablante/i, 'el prompt debe hablar de hablantes');
+  assert.match(p, /hablante/i, 'los prompts deben hablar de hablantes');
   assert.match(p, /no.*(infieras|asumas|asuma|interpretes|deduzcas).*rol|arbitrario/i,
-    'el prompt debe declarar que el label de hablante no es un rol');
+    'los prompts deben declarar que el label de hablante no es un rol');
+});
+
+// --- generateMindmap: reintenta SOLO el call del mindmap --------------------
+// Un JSON roto NO debe repetir los 11 bloques + condensado + resumen: eso
+// costó cuota y ~2 min extra en la corrida de 92 min del 29/11.
+
+const VALID_RAW = JSON.stringify({
+  mindmap: {
+    title: 'Bienestar Universitario',
+    sections: [
+      {
+        title: 'Presentación',
+        layout: 'topics',
+        topics: [{ title: 'Contexto', branches: [{ label: 'Intro', detail: 'd', points: [] }] }],
+      },
+    ],
+  },
+});
+
+// Malformado a propósito: falta la comilla que abre la clave "sections".
+const BROKEN_RAW = '{ "mindmap": { "title": "X", sections: [ { "title": "y" } ] } }';
+
+test('generateMindmap reintenta el call y devuelve el mindmap ante JSON roto', async () => {
+  const attempts = [];
+  const call = async (messages, attempt) => {
+    attempts.push(attempt);
+    return attempt === 0 ? BROKEN_RAW : VALID_RAW;
+  };
+
+  const out = await generateMindmap([{ role: 'user', content: 'x' }], { call, pauseMs: 0 });
+
+  assert.ok(out && out.sections.length === 1, 'debe devolver el mindmap del intento 2');
+  assert.equal(out.title, 'Bienestar Universitario');
+  assert.deepEqual(attempts, [0, 1], 'debe reintentar exactamente una vez más');
+});
+
+test('generateMindmap propaga el 429 sin reintentar (lo decide el runner)', async () => {
+  let calls = 0;
+  const call = async () => {
+    calls += 1;
+    throw new Error('AI chat error: 429 [{"error":{"status":"RESOURCE_EXHAUSTED"}}]');
+  };
+
+  await assert.rejects(
+    () => generateMindmap([], { call, pauseMs: 0 }),
+    /429/,
+  );
+  assert.equal(calls, 1, 'un error de cuota no se reintenta acá');
+});
+
+test('generateMindmap agota los intentos y lanza el error de parseo', async () => {
+  let calls = 0;
+  const call = async () => {
+    calls += 1;
+    return BROKEN_RAW;
+  };
+
+  await assert.rejects(
+    () => generateMindmap([], { call, attempts: 3, pauseMs: 0 }),
+    /JSON del mindmap inválido/,
+  );
+  assert.equal(calls, 3, 'debe gastar los 3 intentos antes de rendirse');
+});
+
+test('generateMindmap también reintenta cuando el call lanza (no sólo el parseo)', async () => {
+  const attempts = [];
+  const call = async (messages, attempt) => {
+    attempts.push(attempt);
+    // Error de red genérico: reintentable. (429/413/timeout se propagan.)
+    if (attempt === 0) throw new Error('AI chat: socket hang up');
+    return VALID_RAW;
+  };
+
+  const out = await generateMindmap([], { call, pauseMs: 0 });
+
+  assert.equal(out.title, 'Bienestar Universitario');
+  assert.deepEqual(attempts, [0, 1]);
 });
