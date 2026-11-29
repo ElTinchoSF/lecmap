@@ -28,6 +28,22 @@ import java.io.IOException
 fun isServerProcessing(status: String?): Boolean =
   status == "summarizing" || status == "transcribing" || status == "queued"
 
+/**
+ * Id real del servidor de una nota. En el merge, las notas locales traen
+ * `serverId`; las puras de servidor lo tienen en `id` (el mismo criterio que
+ * usaba el Detail de MainActivity).
+ */
+fun serverIdOf(d: RecordingDto): String? =
+  d.serverId ?: d.id?.takeIf { d.localId == null }
+
+/**
+ * Notas cuyo análisis sigue vivo en el servidor: las candidatas a retomar el
+ * seguimiento cuando entra un refresh. El job corre en el backend — si la app
+ * se mata o queda freezada en segundo plano, al volver hay que seguirlo.
+ */
+fun pendingServerIds(items: List<RecordingDto>): List<String> =
+  items.mapNotNull { d -> serverIdOf(d)?.takeIf { isServerProcessing(d.status) } }
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
   // Se conserva la clave "notas_ia" para no perder el servidor ya configurado.
   private val prefs = app.getSharedPreferences("notas_ia", Context.MODE_PRIVATE)
@@ -332,6 +348,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val locals = withContext(Dispatchers.IO) { store.list() }
         list = merge(locals, server)
         error = null
+        // B: notas que siguen procesándose en el servidor → seguimiento nuevo.
+        resumePendingAnalysis(list)
         // S1: una lista del servidor con el token guardado valida la sesión.
         if (accessToken.isNotEmpty()) isLoggedIn = true
       } catch (e: Exception) {
@@ -351,6 +369,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
               val locals2 = withContext(Dispatchers.IO) { store.list() }
               list = merge(locals2, server)
               error = null
+              resumePendingAnalysis(list)
               // S1: el refresh del token revalida la sesión.
               if (accessToken.isNotEmpty()) isLoggedIn = true
               return@launch
@@ -381,6 +400,76 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
       }
     }
+  }
+
+  /**
+   * serverIds con un seguimiento de análisis en curso: evita duplicar el
+   * polling cuando refresh() y un analyze()/summarize() en vuelo miran la
+   * misma nota.
+   */
+  private val watchingIds = mutableSetOf<String>()
+
+  /**
+   * Retoma el seguimiento de las notas que siguen procesándose en el
+   * servidor. Es lo que hace que el análisis "sobreviva" a que el usuario
+   * cierre la app o el sistema mate el proceso: el job no se detiene en el
+   * backend, y acá la app vuelve a mirarlo en cuanto hay un refresh
+   * (arranque, ON_RESUME). Sólo actualiza la store y la lista — no toca
+   * `busy`, `selected` ni `error`, porque no es una acción del usuario.
+   */
+  private fun resumePendingAnalysis(items: List<RecordingDto>) {
+    for (sid in pendingServerIds(items)) {
+      if (!watchingIds.add(sid)) continue
+      viewModelScope.launch {
+        try {
+          val d = withContext(Dispatchers.IO) { awaitTerminal(sid) }
+          withContext(Dispatchers.IO) { store.updateFromServer(sid, d) }
+          refresh()
+        } catch (e: Exception) {
+          android.util.Log.w("AnalysisResume", "seguimiento de $sid terminó: ${e.message}")
+        } finally {
+          watchingIds.remove(sid)
+        }
+      }
+    }
+  }
+
+  /**
+   * Polling neutro del seguimiento en background: espera el estado terminal
+   * sin tocar la UI. Si el servidor no responde (la app está en segundo
+   * plano y la red se corta), no aborta: reintenta hasta el deadline, igual
+   * que awaitTranscribe/awaitSummary.
+   */
+  private suspend fun awaitTerminal(serverId: String): RecordingDto = withContext(Dispatchers.IO) {
+    val deadline = System.currentTimeMillis() + 90 * 60_000
+    var last: RecordingDto? = null
+    var authRetries = 0
+    while (System.currentTimeMillis() < deadline) {
+      delay(3000)
+      val d = try {
+        api.get(serverId)
+      } catch (he: HttpException) {
+        // El token de acceso vence a las 24 h: sin esto el seguimiento moría
+        // con un 401 y la card quedaba pegada en "Resumiendo…" con el
+        // servidor ya en ready. El refresh lo manda refresh() (coalescea la
+        // rotación del token — dos rotaciones concurrentes cierran la sesión);
+        // acotado para no martillear si la sesión murió de verdad.
+        if (he.code() == 401 && authRetries < 3) {
+          authRetries++
+          android.util.Log.w("AnalysisResume", "401 en seguimiento de $serverId → refresh (intento $authRetries)")
+          refresh()
+          delay(3_000)
+          continue
+        }
+        throw he
+      } catch (io: IOException) {
+        continue
+      }
+      authRetries = 0
+      last = d
+      if (!isServerProcessing(d.status)) return@withContext d
+    }
+    last ?: api.get(serverId)
   }
 
   fun toggle(rec: RecordingDto) {
@@ -554,6 +643,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     viewModelScope.launch {
       busy = true
       error = null
+      // B: un refresh durante el resumen no debe duplicar el seguimiento.
+      watchingIds.add(serverId)
       try {
         val started = withContext(Dispatchers.IO) { api.summarize(serverId, SummarizeReq()) }
         if (started.status == "summarizing") {
@@ -571,6 +662,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
       } catch (e: Exception) {
         if (!handleGone(e)) error = friendly(e)
       } finally {
+        watchingIds.remove(serverId)
         busy = false
       }
     }
@@ -609,6 +701,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
           // esta nota se re-subió tras el vaciado de la DB).
           current = withContext(Dispatchers.IO) { api.get(serverId) }
         }
+
+        // B: mientras corre este análisis, un refresh (ON_RESUME) no debe
+        // abrir un seguimiento paralelo para la misma nota.
+        serverId?.let { watchingIds.add(it) }
 
         if (current.transcript.isNullOrEmpty()) {
           if (current.audioPath == null) {
@@ -664,6 +760,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
           refresh()
         }
       } finally {
+        serverId?.let { watchingIds.remove(it) }
         busy = false
       }
     }

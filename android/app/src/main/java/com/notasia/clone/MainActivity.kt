@@ -319,11 +319,10 @@ fun AppScreen(vm: AppViewModel = viewModel()) {
                 // Nota pura de servidor: serverId no está seteado (solo lo
                 // completa el merge con copia local) — el id real está en `id`,
                 // y para notas locales `id == localId`, por eso el takeIf.
-                fun serverOf(d: RecordingDto): String? =
-                  d.serverId ?: d.id?.takeIf { d.localId == null }
+                // serverIdOf (AppViewModel) es el único dueño de esa regla.
                 val s = vm.selected ?: rec
                 nameLocalId = s.localId ?: rec.localId
-                nameServerId = serverOf(s) ?: serverOf(rec)
+                nameServerId = serverIdOf(s) ?: serverIdOf(rec)
                 nameDraft = (s.title ?: rec.title ?: "").orEmpty()
                 nameSuggested = nameDraft
                 showNamePrompt = true
