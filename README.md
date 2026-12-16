@@ -11,7 +11,7 @@ Grabá una clase, transcribila, resumila y convertí el contenido en un mapa de 
 
 - `backend/` Node + Fastify + Postgres (Supabase, vía `pg`). API compartida web/Android. STT/LLM vía Groq (API compatible OpenAI). Auth con el JWT de Supabase, datos aislados por `user_id`.
 - `web/` React + Vite + TS. Grabación con MediaRecorder, importación de archivos de audio externos (botón "Importar" + dropzone), upload, transcripción, resumen, Q&A, búsqueda.
-- `android/` Kotlin nativo con Jetpack Compose. Grabación con MediaRecorder, subida al backend con Retrofit, lista, detalle, resumen, Q&A y los mismos 7 diseños de mapa de ideas que la web.
+- `android/` Kotlin nativo con Jetpack Compose. Grabación con MediaRecorder, importación de archivos de audio externos (selector SAF), subida al backend con Retrofit, lista, detalle, resumen, Q&A y los mismos 7 diseños de mapa de ideas que la web.
 - `docs/API.md` contrato compartido.
 
 ## Web publicada
