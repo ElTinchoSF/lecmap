@@ -795,6 +795,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     viewModelScope.launch {
       busy = true
       error = null
+      // Lista fresca al arrancar: una nota creada en otro dispositivo (web)
+      // tiene que aparecer aunque el análisis dure horas (el refresh sólo
+      // también corre al volver a la app, pero un análisis largo deja la
+      // lista vieja todo el tiempo).
+      refresh()
       var local = rec.localId?.let { store.get(it) }
         ?: rec.serverId?.let { store.findByServerId(it) }
       var serverId = rec.serverId ?: local?.serverId
