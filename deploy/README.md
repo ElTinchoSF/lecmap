@@ -23,11 +23,12 @@ Crear `.env` en este directorio (no se commitea). Generar secrets con `openssl r
 | `WORKER_TOKEN` | sí | Token compartido backend ↔ worker |
 | `SUPABASE_URL` | sí | `https://<proyecto>.supabase.co` — solo Auth (JWT ES256 vía JWKS); en `NODE_ENV=production` sin ella el proceso no arranca |
 | `GEMINI_API_KEY` | opcional* | Con esta presente el backend usa **gemini** (free tier, S5) |
-| `OPENAI_API_KEY` | opcional* | Clave **Groq** (compatible OpenAI) — proveedor LLM actual en Render |
+| `OPENAI_API_KEY` | opcional* | Clave **Groq** (compatible OpenAI). En modo auto es el **fallback**: si Gemini devuelve 429 tras agotar reintentos (cuota diaria), el call se reenvía a Groq |
 | `OPENAI_BASE_URL` | no | Default `https://api.groq.com/openai/v1` |
 | `CHAT_MODEL` / `LLM_MODEL` | no | Modelo LLM (groq); default `openai/gpt-oss-120b`. Con gemini es la base de ambos tiers |
 | `LLM_MODEL_MAIN` | no | Modelo del tier **calidad**: sólo el call final del resumen |
 | `LLM_MODEL_BULK` | no | Modelo del tier **volumen**: chunks, condensado, mindmap y preguntas |
+| `LLM_MODEL_GROQ` | no | Modelo del **fallback** a Groq (default `openai/gpt-oss-120b`). Ignora los tiers: en configs mixtas traen nombres de modelo de Gemini |
 | `LLM_PROVIDER` | no | Override explícito: `gemini` \| `groq` |
 | `GEMINI_RPM` | no | Default `15` — techo de **pedidos por minuto** de Gemini free tier. El pacer de ventana espera antes de mandar el que sigue (no rechaza). `0` desactiva el pacer |
 | `RPM_WINDOW_MS` | no | Default `60000` — ancho de la ventana del pacer RPM (existe para los tests) |

@@ -3,6 +3,8 @@
 //   - groq:   plan gratis (8K TPM)           → con pacer TPM_BUDGET
 // El proveedor se resuelve por llamada (no al importar) para que los tests
 // y los cambios de env en runtime no queden congelados.
+// Fallback en modo auto: un 429 de Gemini tras agotar reintentos reenvía el
+// call a Groq (cuota independiente); ver chat().
 
 const chatWindow = [];
 // Presupuesto de tokens por minuto SOLO para groq free (8000 TPM reales).
@@ -110,8 +112,8 @@ function modelForTier(baseModel, tier) {
 }
 
 /** Resuelve el proveedor actual. Lanza si falta la clave. */
-function resolveProvider(tier = 'default') {
-  const explicit = (process.env.LLM_PROVIDER || '').trim().toLowerCase();
+function resolveProvider(tier = 'default', { forceGroq = false } = {}) {
+  const explicit = forceGroq ? 'groq' : (process.env.LLM_PROVIDER || '').trim().toLowerCase();
   const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
   const groqKey = (process.env.OPENAI_API_KEY || '').trim();
 
@@ -134,6 +136,18 @@ function resolveProvider(tier = 'default') {
     throw new Error(`LLM_PROVIDER desconocido: "${provider}" (use "gemini" o "groq")`);
   }
   if (!groqKey) throw new Error('Falta OPENAI_API_KEY (o setee LLM_PROVIDER=gemini con GEMINI_API_KEY)');
+  // En el fallback desde Gemini los tiers traen nombres de modelo de Gemini
+  // (configs mixtas): se usa LLM_MODEL_GROQ (o el default de Groq), sin tiers.
+  if (forceGroq) {
+    return {
+      name: 'groq',
+      baseUrl: (process.env.LLM_BASE_URL || process.env.OPENAI_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\/$/, ''),
+      key: groqKey,
+      model: (process.env.LLM_MODEL_GROQ || 'openai/gpt-oss-120b').trim(),
+      maxTokensField: 'max_completion_tokens',
+      paced: true,
+    };
+  }
   const base = (process.env.LLM_MODEL || process.env.CHAT_MODEL || 'openai/gpt-oss-120b').trim();
   return {
     name: 'groq',
@@ -180,10 +194,27 @@ export function llmInfo() {
  *
  * `tier`: 'main' (calidad — resumen final) o 'default' (volumen). Ver
  * modelForTier(): controla qué modelo responde según la cuota free por modelo.
+ *
+ * Fallback: en modo auto, si Gemini responde 429 tras agotar sus reintentos
+ * (cuota diaria), el call se reenvía a Groq — cuota independiente. Con
+ * LLM_PROVIDER explícito no se salta: el proveedor es una decisión de config.
  */
 export async function chat(messages, { json = false, maxTokens = 3000, tier = 'default' } = {}) {
-  const p = resolveProvider(tier);
+  const primary = resolveProvider(tier);
+  try {
+    return await chatWith(primary, messages, { json, maxTokens });
+  } catch (e) {
+    const explicit = (process.env.LLM_PROVIDER || '').trim().toLowerCase();
+    const groqKey = (process.env.OPENAI_API_KEY || '').trim();
+    if (!explicit && primary.name === 'gemini' && e.status === 429 && groqKey) {
+      const fallback = resolveProvider(tier, { forceGroq: true });
+      return await chatWith(fallback, messages, { json, maxTokens });
+    }
+    throw e;
+  }
+}
 
+async function chatWith(p, messages, { json = false, maxTokens = 3000 } = {}) {
   const body = {
     model: p.model,
     messages,
@@ -229,6 +260,8 @@ export async function chat(messages, { json = false, maxTokens = 3000, tier = 'd
       await sleep(waitMs);
       continue;
     }
-    throw new Error(`AI chat error: ${res.status} ${bodyText}`);
+    const err = new Error(`AI chat error: ${res.status} ${bodyText}`);
+    err.status = res.status;
+    throw err;
   }
 }

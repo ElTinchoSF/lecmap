@@ -25,9 +25,11 @@ beforeEach(() => {
   // Limpio cualquier resto de entorno de otros tests.
   delete process.env.LLM_PROVIDER;
   delete process.env.GEMINI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
   delete process.env.LLM_MODEL;
   delete process.env.LLM_MODEL_MAIN;
   delete process.env.LLM_MODEL_BULK;
+  delete process.env.LLM_MODEL_GROQ;
   delete process.env.LLM_BASE_URL;
   delete process.env.RPM_WINDOW_MS;
   // Por defecto el pacer RPM apagado: los tests que no lo estudian no deben
@@ -312,4 +314,78 @@ test('gemini: 429 sin retryDelay se propaga sin reintentar (sin esperas ciegas)'
 
   await assert.rejects(() => llm.chat([{ role: 'user', content: 'hola' }]), /429/);
   assert.equal(calls.length, 1, 'sin retryDelay no hay con qué esperar: un solo intento');
+});
+
+// --- Fallback a Groq ante cuota diaria agotada de Gemini --------------------
+// En modo auto (sin LLM_PROVIDER explícito) un 429 de Gemini que sobrevive a
+// los reintentos cae a Groq: su cuota es independiente de la de Google. Con
+// LLM_PROVIDER explícito NO se salta — el proveedor es una decisión de config.
+
+function mockGemini429ThenGroqOk() {
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options, body: JSON.parse(options.body) });
+    if (url.includes('generativelanguage')) {
+      return { ok: false, status: 429, text: async () => 'cuota diaria agotada' };
+    }
+    return { ok: true, json: async () => ({ choices: [{ message: { content: 'desde-groq' } }] }) };
+  };
+}
+
+test('fallback: gemini 429 persistente → el call sale por Groq', async () => {
+  delete process.env.LLM_PROVIDER;
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  process.env.OPENAI_API_KEY = 'gsk-fb';
+  mockGemini429ThenGroqOk();
+
+  const out = await llm.chat([{ role: 'user', content: 'hola' }], { maxTokens: 10 });
+
+  assert.equal(out, 'desde-groq');
+  assert.equal(calls.length, 2, 'un intento a gemini y uno a groq');
+  assert.ok(calls[0].url.includes('generativelanguage'), 'el primero debe ser gemini');
+  assert.ok(calls[1].url.includes('api.groq.com'), 'el segundo debe ser groq');
+  assert.equal(calls[1].options.headers.Authorization, 'Bearer gsk-fb');
+  assert.equal(calls[1].body.max_completion_tokens, 10, 'groq usa max_completion_tokens');
+  assert.equal(calls[1].body.reasoning_effort, undefined, 'reasoning_effort es de gemini');
+});
+
+test('fallback: sin OPENAI_API_KEY el 429 de gemini se propaga', async () => {
+  delete process.env.LLM_PROVIDER;
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return { ok: false, status: 429, text: async () => 'cuota' };
+  };
+
+  await assert.rejects(
+    () => llm.chat([{ role: 'user', content: 'x' }], { maxTokens: 10 }),
+    /429/,
+  );
+  assert.equal(calls.length, 1, 'sin key de groq no hay adónde caer');
+});
+
+test('fallback: usa LLM_MODEL_GROQ y no los tiers con nombres de gemini', async () => {
+  delete process.env.LLM_PROVIDER;
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  process.env.OPENAI_API_KEY = 'gsk-fb';
+  process.env.LLM_MODEL_MAIN = 'gemini-caro';
+  process.env.LLM_MODEL_BULK = 'gemini-barato';
+  process.env.LLM_MODEL_GROQ = 'groq-de-fallback';
+  mockGemini429ThenGroqOk();
+
+  await llm.chat([{ role: 'user', content: 'hola' }], { maxTokens: 10, tier: 'main' });
+
+  assert.equal(calls[1].body.model, 'groq-de-fallback');
+});
+
+test('fallback: LLM_PROVIDER explícito no cambia de proveedor', async () => {
+  process.env.LLM_PROVIDER = 'gemini';
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  process.env.OPENAI_API_KEY = 'gsk-fb';
+  mockGemini429ThenGroqOk();
+
+  await assert.rejects(
+    () => llm.chat([{ role: 'user', content: 'hola' }], { maxTokens: 10 }),
+    /429/,
+  );
+  assert.equal(calls.length, 1, 'con proveedor explícito no se intenta groq');
 });

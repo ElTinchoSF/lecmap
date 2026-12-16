@@ -52,6 +52,8 @@ services:
       # Sin estas claves ambos tiers caen a LLM_MODEL (comportamiento previo).
       LLM_MODEL_MAIN: ${LLM_MODEL_MAIN:-}
       LLM_MODEL_BULK: ${LLM_MODEL_BULK:-}
+      # Fallback a Groq ante 429 de Gemini (cuota diaria): modelo del salto.
+      LLM_MODEL_GROQ: ${LLM_MODEL_GROQ:-}
       CHAT_MODEL: ${CHAT_MODEL:-}
       QUOTA_AUDIO_SECONDS_PER_DAY: ${QUOTA_AUDIO_SECONDS_PER_DAY:-7200}
       # Admin API de Supabase (gestor de usuarios, S8): secret key, solo VM.
