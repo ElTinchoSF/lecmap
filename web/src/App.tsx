@@ -854,6 +854,13 @@ function noteNeedsAnalysis(note: NoteView): boolean {
   return !note.summary || note.transcript.length === 0;
 }
 
+/** Estados en los que el backend ya está procesando la nota: mientras duren,
+ *  la tarjeta muestra el aviso en celeste y no se ofrecen acciones de análisis
+ *  (evita doble "Analizar"/"Transcribir" tras recargar la página). */
+function isWorkingStatus(status: string): boolean {
+  return status === 'uploading' || status === 'queued' || status === 'transcribing';
+}
+
 export default function App() {
   const auth = useAuth();
   const [serverNotes, setServerNotes] = useState<Recording[]>([]);
@@ -1785,7 +1792,7 @@ export default function App() {
                 {/* S7: sin estado crudo "summarizing" cuando ya hay label de resumen. */}
                 {note.status !== 'summarizing' && (
                   <div className={`rec-status ${note.status}`}>
-                    {note.serverId ? note.status : 'local'}
+                    {note.serverId || isWorkingStatus(note.status) ? note.status : 'local'}
                     {note.hasLocalAudio ? ' · audio local' : ''}
                   </div>
                 )}
@@ -1799,7 +1806,7 @@ export default function App() {
                   <div style={{ marginTop: 8, color: 'var(--accent)', fontSize: 12 }}>
                     Resumiendo… puede tardar unos minutos
                   </div>
-                ) : noteNeedsAnalysis(note) && (note.serverId || note.hasLocalAudio) ? (
+                ) : noteNeedsAnalysis(note) && !isWorkingStatus(note.status) && (note.serverId || note.hasLocalAudio) ? (
                   <button
                     className="btn btn-secondary"
                     style={{ marginTop: 8, padding: '4px 10px', fontSize: 12 }}
@@ -1821,10 +1828,6 @@ export default function App() {
               <div className="detail-header">
                 <h2>{sel.title}</h2>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                  {/* S7: durante "summarizing" solo queda el label de resumen. */}
-                {sel.status !== 'summarizing' && (
-                  <span className={`status-badge ${sel.status}`}>{sel.serverId ? sel.status : 'local'}</span>
-                )}
                   <button className="btn btn-secondary" onClick={close} title="Cerrar detalle">Cerrar ✕</button>
                   <button className="btn btn-danger" onClick={remove} disabled={busy || sel.status === 'summarizing'}>Eliminar nota</button>
                 </div>
@@ -1852,10 +1855,13 @@ export default function App() {
               <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
                 {sel.serverId || sel.hasLocalAudio ? (
                   /* S6: en el detalle solo "Transcribir" + "Resumir"; "Analizar"
-                     vive únicamente en la tarjeta y encadena ambos pasos. */
-                  <button className="btn btn-primary" onClick={() => analyze(sel, true)} disabled={busy || sel.status === 'summarizing'}>
-                    {sel.serverId ? 'Transcribir' : 'Transcribir (subir audio)'}
-                  </button>
+                     vive únicamente en la tarjeta y encadena ambos pasos.
+                     Mientras la nota está en proceso no se ofrece re-análisis. */
+                  isWorkingStatus(sel.status) ? null : (
+                    <button className="btn btn-primary" onClick={() => analyze(sel, true)} disabled={busy || sel.status === 'summarizing'}>
+                      {sel.serverId ? 'Transcribir' : 'Transcribir (subir audio)'}
+                    </button>
+                  )
                 ) : (
                   <span style={{ color: 'var(--text2)', fontSize: 13, alignSelf: 'center' }}>
                     Audio liberado: no queda audio para reanalizar.

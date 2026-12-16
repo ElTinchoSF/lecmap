@@ -286,6 +286,10 @@ body {
 .rec-status.ready { color: var(--green); }
 .rec-status.error { color: var(--red); }
 .rec-status.summarizing { color: var(--accent); }
+/* Mismo celeste que los demás avisos mientras el backend procesa la nota. */
+.rec-status.queued,
+.rec-status.uploading,
+.rec-status.transcribing { color: var(--accent); }
 
 .detail {
   background: var(--surface);
@@ -310,18 +314,6 @@ body {
 }
 
 .detail-header h2 { font-size: 1.4rem; }
-
-.status-badge {
-  padding: 4px 12px;
-  border-radius: 20px;
-  font-size: 0.8rem;
-  font-weight: 600;
-}
-
-.status-badge.ready { background: rgba(52, 211, 153, 0.2); color: var(--green); }
-.status-badge.error { background: rgba(248, 113, 113, 0.2); color: var(--red); }
-.status-badge.queued, .status-badge.transcribing { background: rgba(56, 189, 248, 0.2); color: var(--accent); }
-.status-badge.summarizing { background: rgba(56, 189, 248, 0.2); color: var(--accent); }
 
 .player {
   background: var(--surface2);
