@@ -51,6 +51,14 @@ object RecordingState {
     internal set
 
   /**
+   * true si [pendingTitle] viene de un archivo importado (no de una toma):
+   * el diálogo de nombre muestra "Importar archivo" en vez de
+   * "Guardar grabación".
+   */
+  var pendingTitleImport by mutableStateOf(false)
+    internal set
+
+  /**
    * Ruta absoluta del `.m4a` en curso. Mientras existe, `LocalStore.recoverOrphans()`
    * la excluye: sin esto, cualquier `refresh()` a mitad de grabación trataba el
    * archivo como huérfano y creaba una nota fantasma antes de presionar Detener.
@@ -74,6 +82,12 @@ object RecordingState {
     val t = pendingTitle
     pendingTitle = null
     return t
+  }
+
+  fun consumePendingTitleImport(): Boolean {
+    val v = pendingTitleImport
+    pendingTitleImport = false
+    return v
   }
 }
 
@@ -298,6 +312,7 @@ class RecordingService : Service() {
         LocalStore(applicationContext).upsert(note)
         RecordingState.savedLocalId = localId
         RecordingState.pendingTitle = title
+        RecordingState.pendingTitleImport = false
         RecordingState.uploadError = null
       } catch (e: Exception) {
         RecordingState.uploadError = "No se pudo guardar la nota: ${e.message ?: "error"}"

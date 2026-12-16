@@ -165,6 +165,8 @@ fun AppScreen(vm: AppViewModel = viewModel()) {
   var nameLocalId by remember { mutableStateOf<String?>(null) }
   var nameServerId by remember { mutableStateOf<String?>(null) }
   var nameSuggested by remember { mutableStateOf("") }
+  // true si el diálogo abre por un archivo importado (título "Importar archivo").
+  var nameIsImport by remember { mutableStateOf(false) }
   // Al volver a la app, reintenta grabaciones que quedaron sin subir.
   DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
@@ -192,6 +194,14 @@ fun AppScreen(vm: AppViewModel = viewModel()) {
     }
   }
 
+  // Importar archivo de audio externo (SAF): sin permisos en el manifest; el
+  // sistema entrega un Uri de lectura y el ViewModel lo copia a filesDir.
+  val importLauncher = rememberLauncherForActivityResult(
+    ActivityResultContracts.OpenDocument()
+  ) { uri ->
+    if (uri != null) vm.importAudio(uri)
+  }
+
   LaunchedEffect(Unit) {
     vm.refresh()
   }
@@ -213,9 +223,11 @@ fun AppScreen(vm: AppViewModel = viewModel()) {
   }
 
   // El servicio guarda la nota local aunque la app esté en segundo plano.
+  // También se dispara tras importar un archivo (mismo canal de nombre).
   LaunchedEffect(RecordingState.savedLocalId) {
     val id = RecordingState.consumeSaved() ?: return@LaunchedEffect
     val suggested = RecordingState.consumePendingTitle()
+    val isImport = RecordingState.consumePendingTitleImport()
     vm.refresh()
     // S2: al terminar la toma se pide el nombre. Si el diálogo se cierra sin
     // guardar, la nota conserva el título sugerido (no se pierde la grabación).
@@ -224,6 +236,7 @@ fun AppScreen(vm: AppViewModel = viewModel()) {
       nameServerId = null
       nameSuggested = suggested
       nameDraft = suggested
+      nameIsImport = isImport
       showNamePrompt = true
     }
   }
@@ -283,6 +296,7 @@ fun AppScreen(vm: AppViewModel = viewModel()) {
           email = vm.userEmail,
           onToggle = ::toggleRecording,
           onPause = ::togglePauseRecording,
+          onImport = { importLauncher.launch(arrayOf("audio/*")) },
           onServer = { showServer = true },
           onLogout = { showLogout = true },
         )
@@ -325,6 +339,7 @@ fun AppScreen(vm: AppViewModel = viewModel()) {
                 nameServerId = serverIdOf(s) ?: serverIdOf(rec)
                 nameDraft = (s.title ?: rec.title ?: "").orEmpty()
                 nameSuggested = nameDraft
+                nameIsImport = false
                 showNamePrompt = true
               },
             )
@@ -404,7 +419,14 @@ fun AppScreen(vm: AppViewModel = viewModel()) {
       onDismissRequest = { showNamePrompt = false },
       containerColor = Surface1,
       title = {
-        Text(if (nameServerId != null) "Renombrar" else "Guardar grabación", color = TextPrimary)
+        Text(
+          when {
+            nameServerId != null -> "Renombrar"
+            nameIsImport -> "Importar archivo"
+            else -> "Guardar grabación"
+          },
+          color = TextPrimary,
+        )
       },
       text = {
         OutlinedTextField(
@@ -489,6 +511,7 @@ private fun Header(
   email: String,
   onToggle: () -> Unit,
   onPause: () -> Unit,
+  onImport: () -> Unit,
   onServer: () -> Unit,
   onLogout: () -> Unit,
 ) {
@@ -523,6 +546,12 @@ private fun Header(
         SecondaryButton(
           text = "Salir",
           onClick = onLogout,
+          enabled = !busy,
+          modifier = Modifier.padding(end = 8.dp),
+        )
+        SecondaryButton(
+          text = "Importar",
+          onClick = onImport,
           enabled = !busy,
           modifier = Modifier.padding(end = 8.dp),
         )
@@ -671,7 +700,9 @@ private fun RecordingCard(
           modifier = Modifier.padding(top = 4.dp),
         )
       }
-      if (needsAnalysis) {
+      // Mientras el servidor procesa (transcribing/queued) no se ofrece
+      // re-análisis: el estado de arriba ya dice que está trabajando.
+      if (needsAnalysis && !isServerProcessing(rec.status)) {
         TextButton(
           onClick = onAnalyze,
           enabled = !busy,
@@ -794,7 +825,10 @@ private fun Detail(
     ) {
       // S6: en el detalle solo "Transcribir" + "Resumir"; el "Analizar" que
       // encadena ambos pasos vive únicamente en la tarjeta (RecordingCard).
-      PrimaryButton(text = "Transcribir", onClick = { vm.transcribe() }, enabled = !vm.busy)
+      // Mientras el servidor procesa no se ofrece re-análisis (paridad web).
+      if (!isServerProcessing(rec.status)) {
+        PrimaryButton(text = "Transcribir", onClick = { vm.transcribe() }, enabled = !vm.busy)
+      }
       SecondaryButton(
         text = "Resumir",
         onClick = { vm.summarize() },

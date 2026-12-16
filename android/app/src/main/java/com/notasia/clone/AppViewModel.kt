@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -27,6 +28,36 @@ import java.io.IOException
 // otro estado (ready, error, …) es terminal y cierra el banner de espera.
 fun isServerProcessing(status: String?): Boolean =
   status == "summarizing" || status == "transcribing" || status == "queued"
+
+// Espejo de MIME_BY_EXT del backend (backend/src/index.js): la extensión del
+// nombre decide la validez y el content-type del multipart.
+private val MIME_BY_EXT = mapOf(
+  "wav" to "audio/wav",
+  "mp3" to "audio/mpeg",
+  "m4a" to "audio/mp4",
+  "mp4" to "audio/mp4",
+  "aac" to "audio/aac",
+  "ogg" to "audio/ogg",
+  "oga" to "audio/ogg",
+  "opus" to "audio/ogg",
+  "flac" to "audio/flac",
+  "webm" to "audio/webm",
+)
+
+/** Content-type del multipart a partir del nombre del archivo. */
+fun mimeForExt(name: String): String =
+  MIME_BY_EXT[name.substringAfterLast('.', "").lowercase()] ?: "audio/mp4"
+
+/** true si la extensión es una que el backend acepta en POST /recordings. */
+fun isSupportedAudioExt(name: String): Boolean =
+  name.substringAfterLast('.', "").lowercase() in MIME_BY_EXT
+
+// El worker de prod rechaza archivos de más de 100 MB (WORKER_MAX_MB):
+// conviene frenar en el cliente antes que fallar recién al transcribir.
+const val MAX_IMPORT_MB = 100
+
+/** Fallo propio de la importación, con mensaje listo para mostrar al usuario. */
+class ImportAudioException(message: String) : Exception(message)
 
 /**
  * Id real del servidor de una nota. En el merge, las notas locales traen
@@ -593,6 +624,93 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
       durationSecondsOf(file).toString().toRequestBody(null),
     )
 
+  /**
+   * Importa un archivo de audio externo (SAF): lo copia a filesDir con el
+   * patrón `nota_<millis>.<ext>`, crea la nota local con status "local" y
+   * ofrece el diálogo de nombre — el mismo camino que una grabación, para que
+   * "Analizar" la suba y la procese con el pipeline existente.
+   */
+  fun importAudio(uri: Uri) {
+    if (busy) return
+    viewModelScope.launch {
+      busy = true
+      error = null
+      try {
+        val (file, title) = withContext(Dispatchers.IO) { copyImported(uri) }
+        val millis = file.name.removePrefix("nota_").substringBefore('.').toLongOrNull()
+          ?: System.currentTimeMillis()
+        val localId = "local_$millis"
+        withContext(Dispatchers.IO) {
+          store.upsert(
+            LocalNote(
+              localId = localId,
+              title = title,
+              createdAt = millis,
+              status = "local",
+              audioFile = file.absolutePath,
+            ),
+          )
+        }
+        // Mismo canal que al detener una toma: el effect de la UI hace el
+        // refresh y abre el diálogo de nombre con el título del archivo.
+        RecordingState.pendingTitle = title
+        RecordingState.pendingTitleImport = true
+        RecordingState.savedLocalId = localId
+      } catch (e: ImportAudioException) {
+        error = e.message
+      } catch (e: Exception) {
+        error = "No se pudo importar el archivo: " + friendly(e)
+      } finally {
+        busy = false
+      }
+    }
+  }
+
+  /** Copia el Uri a filesDir validando extensión y tamaño. Corre en IO. */
+  private fun copyImported(uri: Uri): Pair<File, String> {
+    val app = getApplication<Application>()
+    var displayName: String? = null
+    var declaredSize: Long? = null
+    app.contentResolver.query(uri, null, null, null, null)?.use { c ->
+      val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+      val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+      if (c.moveToFirst()) {
+        if (nameIdx >= 0 && !c.isNull(nameIdx)) displayName = c.getString(nameIdx)
+        if (sizeIdx >= 0 && !c.isNull(sizeIdx)) declaredSize = c.getLong(sizeIdx)
+      }
+    }
+    val name = displayName?.takeIf { it.isNotBlank() } ?: "audio"
+    if (!isSupportedAudioExt(name)) {
+      val ext = name.substringAfterLast('.', "")
+      val shown = if (ext.isEmpty()) "" else " (.$ext)"
+      throw ImportAudioException(
+        "Formato no soportado$shown. Formatos válidos: ${MIME_BY_EXT.keys.joinToString(", ")}",
+      )
+    }
+    val maxBytes = MAX_IMPORT_MB.toLong() * 1024 * 1024
+    declaredSize?.let {
+      if (it > maxBytes) throw ImportAudioException("El archivo supera el límite de $MAX_IMPORT_MB MB")
+    }
+    val ext = name.substringAfterLast('.').lowercase()
+    val millis = System.currentTimeMillis()
+    val dest = File(app.filesDir, "nota_$millis.$ext")
+    val opened = app.contentResolver.openInputStream(uri)
+      ?: throw ImportAudioException("No se pudo abrir el archivo")
+    opened.use { input ->
+      dest.outputStream().use { output -> input.copyTo(output) }
+    }
+    if (dest.length() == 0L) {
+      dest.delete()
+      throw ImportAudioException("El archivo está vacío")
+    }
+    if (dest.length() > maxBytes) {
+      dest.delete()
+      throw ImportAudioException("El archivo supera el límite de $MAX_IMPORT_MB MB")
+    }
+    val title = name.substringBeforeLast('.').ifBlank { "Nota importada" }
+    return dest to title
+  }
+
   fun transcribe() {
     val rec = selected ?: return
     val serverId = rec.serverId
@@ -609,7 +727,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
           val file = File(local.audioFile)
           if (file.exists()) {
             val part = MultipartBody.Part.createFormData(
-              "audio", file.name, file.asRequestBody("audio/mp4".toMediaType())
+              "audio", file.name, file.asRequestBody(mimeForExt(file.name).toMediaType())
             )
             withContext(Dispatchers.IO) { api.uploadAudio(serverId, part, durationPartOf(file)) }
           }
@@ -688,7 +806,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
           val file = l.audioFile?.let { File(it) }?.takeIf { it.exists() }
             ?: throw IllegalStateException("El audio local ya no está disponible")
           val part = MultipartBody.Part.createFormData(
-            "audio", file.name, file.asRequestBody("audio/mp4".toMediaType())
+            "audio", file.name, file.asRequestBody(mimeForExt(file.name).toMediaType())
           )
           val titleBody = l.title.toRequestBody("text/plain".toMediaType())
           val created = withContext(Dispatchers.IO) { api.upload(part, titleBody, durationPartOf(file)) }
