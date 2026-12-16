@@ -389,3 +389,43 @@ test('fallback: LLM_PROVIDER explícito no cambia de proveedor', async () => {
   );
   assert.equal(calls.length, 1, 'con proveedor explícito no se intenta groq');
 });
+
+test('fallback: gemini 503 (alta demanda) también cae a Groq', async () => {
+  delete process.env.LLM_PROVIDER;
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  process.env.OPENAI_API_KEY = 'gsk-fb';
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options, body: JSON.parse(options.body) });
+    if (url.includes('generativelanguage')) {
+      return {
+        ok: false,
+        status: 503,
+        text: async () => JSON.stringify({
+          error: { code: 503, message: 'This model is currently experiencing high demand.', status: 'UNAVAILABLE' },
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ choices: [{ message: { content: 'desde-groq' } }] }) };
+  };
+
+  const out = await llm.chat([{ role: 'user', content: 'hola' }], { maxTokens: 10 });
+
+  assert.equal(out, 'desde-groq');
+  assert.ok(calls[1].url.includes('api.groq.com'), 'el503 debe reenviarse a groq');
+});
+
+test('fallback: un500 de gemini NO cae a groq (puede ser error de nuestro request)', async () => {
+  delete process.env.LLM_PROVIDER;
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  process.env.OPENAI_API_KEY = 'gsk-fb';
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return { ok: false, status: 500, text: async () => 'internal error' };
+  };
+
+  await assert.rejects(
+    () => llm.chat([{ role: 'user', content: 'hola' }], { maxTokens: 10 }),
+    /500/,
+  );
+  assert.equal(calls.length, 1, 'el500 se propaga sin fallback');
+});

@@ -188,6 +188,12 @@ export function llmInfo() {
   }
 }
 
+// Estados de Gemini que activan el fallback a Groq: cuota agotada (429) o
+// indisponibilidad transitoria del modelo (502/503/504 — "high demand").
+// Un500 queda fuera: puede ser un error de nuestro request y el fallback lo
+// enmascararía.
+const FALLBACK_STATUSES = [429, 502, 503, 504];
+
 /**
  * Chat completion multi-proveedor. Misma firma que el openaiChat anterior:
  * devuelve el string de content.
@@ -195,9 +201,10 @@ export function llmInfo() {
  * `tier`: 'main' (calidad — resumen final) o 'default' (volumen). Ver
  * modelForTier(): controla qué modelo responde según la cuota free por modelo.
  *
- * Fallback: en modo auto, si Gemini responde 429 tras agotar sus reintentos
- * (cuota diaria), el call se reenvía a Groq — cuota independiente. Con
- * LLM_PROVIDER explícito no se salta: el proveedor es una decisión de config.
+ * Fallback: en modo auto, si Gemini responde con un estado de
+ * [FALLBACK_STATUSES] tras agotar sus reintentos, el call se reenvía a
+ * Groq — cuota y disponibilidad independientes. Con LLM_PROVIDER explícito
+ * no se salta: el proveedor es una decisión de config.
  */
 export async function chat(messages, { json = false, maxTokens = 3000, tier = 'default' } = {}) {
   const primary = resolveProvider(tier);
@@ -206,7 +213,7 @@ export async function chat(messages, { json = false, maxTokens = 3000, tier = 'd
   } catch (e) {
     const explicit = (process.env.LLM_PROVIDER || '').trim().toLowerCase();
     const groqKey = (process.env.OPENAI_API_KEY || '').trim();
-    if (!explicit && primary.name === 'gemini' && e.status === 429 && groqKey) {
+    if (!explicit && primary.name === 'gemini' && FALLBACK_STATUSES.includes(e.status) && groqKey) {
       const fallback = resolveProvider(tier, { forceGroq: true });
       return await chatWith(fallback, messages, { json, maxTokens });
     }
