@@ -670,6 +670,12 @@ function MindmapView({ mm }: { mm: unknown }) {
   );
 }
 
+// Formatos que acepta POST /recordings (MIME_BY_EXT en backend/src/index.js).
+const IMPORT_EXTS = ['wav', 'mp3', 'm4a', 'mp4', 'aac', 'ogg', 'oga', 'opus', 'flac', 'webm'];
+// El worker de prod rechaza archivos de más de 100 MB (WORKER_MAX_MB): conviene
+// frenar en el cliente antes que fallar recién al transcribir.
+const MAX_IMPORT_MB = 100;
+
 /**
  * Duración del blob en segundos (S1: la cuota diaria se mide en segundos de
  * audio). objectURL + <audio>: si los metadata no llegan en 5 s devuelve 0 y
@@ -885,6 +891,9 @@ export default function App() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const detailRef = useRef<HTMLDivElement | null>(null);
   const objectUrlRef = useRef<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const dragDepth = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Debounce de la búsqueda: evita un fetch por cada keystroke.
   useEffect(() => {
@@ -1073,6 +1082,59 @@ export default function App() {
   };
 
   /**
+   * Importa un archivo de audio externo (botón o dropzone): lo guarda en
+   * IndexedDB como nota local con status 'local' — el mismo camino que una
+   * grabación — para que "Analizar" la suba y la procese con el pipeline
+   * existente. La validación de formato/tamaño replica la del backend para
+   * fallar temprano y con mensaje claro.
+   */
+  const importFile = async (file: File) => {
+    if (rec) {
+      setError('Terminá la grabación antes de importar un archivo');
+      return;
+    }
+    setError(null);
+    const hasExt = file.name.includes('.');
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    if (!hasExt || !IMPORT_EXTS.includes(ext)) {
+      setError(`Formato no soportado${hasExt ? ` (.${ext})` : ''}. Formatos válidos: ${IMPORT_EXTS.join(', ')}`);
+      return;
+    }
+    if (file.size === 0) {
+      setError('El archivo está vacío');
+      return;
+    }
+    if (file.size > MAX_IMPORT_MB * 1024 * 1024) {
+      setError(`El archivo supera el límite de ${MAX_IMPORT_MB} MB`);
+      return;
+    }
+    const localId = `local_${Date.now()}`;
+    const note: LocalNote = {
+      id: localId,
+      serverId: null,
+      title: file.name.replace(/\.[^.]+$/, '') || 'Nota importada',
+      createdAt: new Date().toISOString(),
+      status: 'local',
+      transcript: [],
+      summary: null,
+      mindmap: null,
+      hasAudio: true,
+      fileName: file.name,
+    };
+    try {
+      await saveAudio(localId, file);
+      await saveLocalNote(note);
+      await refreshLocals();
+      // Mismo diálogo de nombre que tras grabar (S2): título precargado con
+      // el nombre del archivo; cerrar sin guardar conserva ese título.
+      setRename({ localId, serverId: null, suggested: note.title });
+      setRenameDraft(note.title);
+    } catch (e) {
+      setError('No se pudo guardar el archivo en este dispositivo: ' + errText(e));
+    }
+  };
+
+  /**
    * S2/S4: confirma el nombre del diálogo. Local-only renombra la nota local;
    * con serverId hace PATCH al servidor y sincroniza la copia local (S4).
    */
@@ -1167,7 +1229,8 @@ export default function App() {
 
   const uploadBlob = async (local: LocalNote, blob: Blob): Promise<Recording> => {
     const fd = new FormData();
-    fd.append('audio', blob, 'nota.webm');
+    // fileName real en archivos importados: el backend valida la extensión.
+    fd.append('audio', blob, local.fileName || 'nota.webm');
     // Duración medida en el navegador para que la cuota del día (S1) cobre lo
     // real. Si da 0 igual se manda: el server fallbacka a ffprobe/bytes.
     fd.append('duration', String(Math.round(await blobDurationSeconds(blob))));
@@ -1177,9 +1240,9 @@ export default function App() {
     return r.json();
   };
 
-  const uploadAudioToServer = async (serverId: string, blob: Blob) => {
+  const uploadAudioToServer = async (serverId: string, blob: Blob, fileName?: string) => {
     const fd = new FormData();
-    fd.append('audio', blob, 'nota.webm');
+    fd.append('audio', blob, fileName || 'nota.webm');
     fd.append('duration', String(Math.round(await blobDurationSeconds(blob))));
     const r = await apiFetch(`/recordings/${serverId}/audio`, { method: 'POST', body: fd });
     if (!r.ok) throw new Error(await responseError(r, `No se pudo re-subir el audio (HTTP ${r.status})`));
@@ -1222,7 +1285,7 @@ export default function App() {
         if (!note.hasServerAudio && !note.audioPath && local?.hasAudio) {
           const blob = await getAudio(local.id);
           if (!blob) throw new Error('El audio local ya fue liberado.');
-          detail = await uploadAudioToServer(serverId, blob);
+          detail = await uploadAudioToServer(serverId, blob, local?.fileName);
         }
         const r = await apiFetch(`/recordings/${serverId}/transcribe`, { method: 'POST' });
         if (!r.ok) {
@@ -1489,7 +1552,41 @@ export default function App() {
   };
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      onDragEnter={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        dragDepth.current += 1;
+        setDragOver(true);
+      }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        // relatedTarget null = el pointer salió de la ventana: reset completo.
+        if (!e.relatedTarget) {
+          dragDepth.current = 0;
+          setDragOver(false);
+          return;
+        }
+        dragDepth.current -= 1;
+        if (dragDepth.current <= 0) {
+          dragDepth.current = 0;
+          setDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        dragDepth.current = 0;
+        setDragOver(false);
+        const f = e.dataTransfer.files?.[0];
+        if (f) void importFile(f);
+      }}
+    >
       <div className="header">
         <div className="brand">
           <h1>Lecmap</h1>
@@ -1502,6 +1599,27 @@ export default function App() {
           {auth.session && !rec && (
             <button className="btn btn-secondary" onClick={() => auth.signOut()} title="Cerrar sesión">Salir</button>
           )}
+          {auth.session && !rec && (
+            <button
+              className="btn btn-secondary"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={busy}
+              title="Importar un archivo de audio grabado en otro dispositivo"
+            >
+              Importar
+            </button>
+          )}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={`audio/*,${IMPORT_EXTS.map((e) => `.${e}`).join(',')}`}
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) void importFile(f);
+            }}
+          />
           {rec && (
             <button
               className="btn btn-secondary btn-icon"
@@ -1847,6 +1965,39 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {/* Dropzone: overlay al arrastrar un archivo sobre la ventana.
+          pointerEvents none para no robarle el drop a los hijos. */}
+      {dragOver && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 60,
+            pointerEvents: 'none',
+            background: 'rgba(0,0,0,0.45)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <div
+            style={{
+              border: '2px dashed var(--border)',
+              borderRadius: 12,
+              padding: '32px 48px',
+              background: 'var(--surface)',
+              color: 'var(--text)',
+              textAlign: 'center',
+            }}
+          >
+            <div style={{ fontSize: 18, fontWeight: 600 }}>Soltá el archivo de audio acá</div>
+            <div style={{ opacity: 0.8, marginTop: 6, fontSize: 13 }}>
+              {IMPORT_EXTS.join(', ')} · hasta {MAX_IMPORT_MB} MB
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

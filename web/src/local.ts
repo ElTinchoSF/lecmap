@@ -16,6 +16,9 @@ export type LocalNote = {
   summary: string | null;
   mindmap: unknown;
   hasAudio: boolean;
+  /** Nombre original de un archivo importado (con extensión). Lo usa el upload
+   *  para que el backend valide la extensión real; las grabaciones no lo tienen. */
+  fileName?: string;
 };
 
 const DB_NAME = 'lecmap-local';

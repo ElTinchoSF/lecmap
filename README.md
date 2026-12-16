@@ -10,7 +10,7 @@ Grabá una clase, transcribila, resumila y convertí el contenido en un mapa de 
 ## Estructura
 
 - `backend/` Node + Fastify + Postgres (Supabase, vía `pg`). API compartida web/Android. STT/LLM vía Groq (API compatible OpenAI). Auth con el JWT de Supabase, datos aislados por `user_id`.
-- `web/` React + Vite + TS. Grabación con MediaRecorder, upload, transcripción, resumen, Q&A, búsqueda.
+- `web/` React + Vite + TS. Grabación con MediaRecorder, importación de archivos de audio externos (botón "Importar" + dropzone), upload, transcripción, resumen, Q&A, búsqueda.
 - `android/` Kotlin nativo con Jetpack Compose. Grabación con MediaRecorder, subida al backend con Retrofit, lista, detalle, resumen, Q&A y los mismos 7 diseños de mapa de ideas que la web.
 - `docs/API.md` contrato compartido.
 
@@ -25,7 +25,7 @@ Grabá una clase, transcribila, resumila y convertí el contenido en un mapa de 
 
 ## MVP v1
 
-1. Crear grabación (audio o URL YouTube) -> `POST /recordings`
+1. Crear grabación (audio o URL YouTube) o importar un archivo de audio externo -> `POST /recordings`
 2. Transcribir (Whisper + diarización básica) -> `POST /recordings/:id/transcribe`
 3. Resumir + mapa de ideas adaptativo -> `POST /recordings/:id/summarize`. La IA elige el diseño según el contenido: mapa de temas (`topics`), tabla comparativa (`comparison`), pasos (`steps`), línea de tiempo (`timeline`), glosario (`glossary`), causa-efecto (`cause`) o problema-solución (`solution`). Sin límite de ramas. En clases largas el resumen corre en segundo plano y por bloques para respetar el límite gratuito de Groq (8.000 tokens/minuto); la nota queda en `summarizing` hasta que termina (puede tardar unos minutos).
 4. Preguntar a ApIA -> `POST /recordings/:id/ask`
