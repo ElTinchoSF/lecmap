@@ -203,8 +203,11 @@ const FALLBACK_STATUSES = [429, 502, 503, 504];
  *
  * Fallback: en modo auto, si Gemini responde con un estado de
  * [FALLBACK_STATUSES] tras agotar sus reintentos, el call se reenvía a
- * Groq — cuota y disponibilidad independientes. Con LLM_PROVIDER explícito
- * no se salta: el proveedor es una decisión de config.
+ * Groq — cuota y disponibilidad independientes. Excepción: si el pedido no
+ * entra en el presupuesto TPM de Groq (el pacer lo rechazaría sin salir),
+ * se propaga el error real — quien reintenta es el runner de jobs, con su
+ * backoff. Con LLM_PROVIDER explícito no se salta: el proveedor es una
+ * decisión de config.
  */
 export async function chat(messages, { json = false, maxTokens = 3000, tier = 'default' } = {}) {
   const primary = resolveProvider(tier);
@@ -213,7 +216,12 @@ export async function chat(messages, { json = false, maxTokens = 3000, tier = 'd
   } catch (e) {
     const explicit = (process.env.LLM_PROVIDER || '').trim().toLowerCase();
     const groqKey = (process.env.OPENAI_API_KEY || '').trim();
-    if (!explicit && primary.name === 'gemini' && FALLBACK_STATUSES.includes(e.status) && groqKey) {
+    // Mismo cálculo que usa paceGroq: si no entra, el fallback moriría en
+    // el pacer de Groq sin aportar nada (pedido de18k tokens, p. ej. el
+    // resumen final de una clase larga — la cuota de Groq no lo absorbe).
+    const estimated = estimateMessagesTokens(messages) + maxTokens;
+    const fallbackOk = !explicit && !!groqKey && estimated <= TPM_BUDGET;
+    if (primary.name === 'gemini' && FALLBACK_STATUSES.includes(e.status) && fallbackOk) {
       const fallback = resolveProvider(tier, { forceGroq: true });
       return await chatWith(fallback, messages, { json, maxTokens });
     }

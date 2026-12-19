@@ -429,3 +429,26 @@ test('fallback: un500 de gemini NO cae a groq (puede ser error de nuestro reques
   );
   assert.equal(calls.length, 1, 'el500 se propaga sin fallback');
 });
+
+test('fallback:503 de pedido GRANDE se propaga sin morir en el pacer de Groq', async () => {
+  delete process.env.LLM_PROVIDER;
+  process.env.GEMINI_API_KEY = 'gkey-123';
+  process.env.OPENAI_API_KEY = 'gsk-fb';
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options, body: JSON.parse(options.body) });
+    return { ok: false, status: 503, text: async () => 'high demand' };
+  };
+
+  // ~80k chars /3.5 ≈23k tokens > TPM_BUDGET (7000): el pacer de Groq lo
+  // rechazaría sin salir, así que el fallback no sirve para este call — se
+  // propaga el503 real y quien reintenta es el runner de jobs.
+  const huge = 'x'.repeat(80_000);
+  await assert.rejects(
+    () => llm.chat([{ role: 'user', content: huge }], { maxTokens: 3000 }),
+    /503/,
+  );
+
+  assert.ok(calls.every((c) => c.url.includes('generativelanguage')),
+    'sin llamadas a groq: el pacer lo habría rechazado igual');
+  assert.equal(calls.length, 1, 'un solo intento: el reintento lo hace el runner');
+});
