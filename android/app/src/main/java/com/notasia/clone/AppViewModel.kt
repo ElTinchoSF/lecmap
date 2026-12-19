@@ -392,19 +392,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
           val refreshed = tryRefreshToken()
           android.util.Log.d("SessionFlow", "refresh(): tryRefreshToken=$refreshed")
           if (refreshed) {
-            try {
-              val server = withContext(Dispatchers.IO) { api.list(query).items }
-              withContext(Dispatchers.IO) {
-                for (dto in server) dto.id?.let { store.updateFromServer(it, dto) }
+              try {
+                val server = withContext(Dispatchers.IO) { api.list(query).items }
+                withContext(Dispatchers.IO) {
+                  for (dto in server) dto.id?.let { store.updateFromServer(it, dto) }
+                }
+                val locals2 = withContext(Dispatchers.IO) { store.list() }
+                list = merge(locals2, server)
+                error = null
+                resumePendingAnalysis(list)
+                // S1: el refresh del token revalida la sesión.
+                if (accessToken.isNotEmpty()) isLoggedIn = true
+                return@launch
+              } catch (e: Exception) {
+                // Sólo un401 en el reintento significa sesión muerta de
+                // verdad. Cualquier otro fallo (parseo, DB) NO debe tirar la
+                // sesión al login — se muestra el error y se respeta la
+                // sesión que acaba de validar el refresh.
+                if (e !is HttpException || e.code() != 401) {
+                  if (accessToken.isNotEmpty()) isLoggedIn = true
+                  error = friendly(e)
+                  return@launch
+                }
+                //401 en el reintento → cae al manejo de sesión inválida de abajo.
               }
-              val locals2 = withContext(Dispatchers.IO) { store.list() }
-              list = merge(locals2, server)
-              error = null
-              resumePendingAnalysis(list)
-              // S1: el refresh del token revalida la sesión.
-              if (accessToken.isNotEmpty()) isLoggedIn = true
-              return@launch
-            } catch (_: Exception) { /* cae al error de abajo */ }
           }
           // Sesión inválida: volver al login. S1: nunca con grabación activa —
           // si al terminar la toma sigue inválida, el refresh post-grabación
@@ -1122,7 +1133,18 @@ internal fun merge(locals: List<LocalNote>, server: List<RecordingDto>): List<Re
   for (remote in server) {
     if (remote.id != null && !used.contains(remote.id)) out.add(remote)
   }
-  return out.sortedByDescending { it.createdAt ?: 0L }
+  return out.sortedByDescending { createdAtMillis(it.createdAt) }
+}
+
+/**
+ * Clave de orden para `createdAt`: el backend manda ISO8601 y las notas
+ * locales armadas por [toDto] dejan el epoch en string — ambos formatos
+ * conviven en la misma lista.
+ */
+private fun createdAtMillis(raw: String?): Long {
+  if (raw.isNullOrEmpty()) return 0L
+  raw.toLongOrNull()?.let { return it }
+  return runCatching { java.time.Instant.parse(raw).toEpochMilli() }.getOrDefault(0L)
 }
 
 private fun LocalNote.toDto(remote: RecordingDto?): RecordingDto = RecordingDto(
@@ -1137,7 +1159,7 @@ private fun LocalNote.toDto(remote: RecordingDto?): RecordingDto = RecordingDto(
   localId = localId,
   serverId = remote?.id ?: serverId,
   hasLocalAudio = audioFile?.let { File(it).exists() } == true,
-  createdAt = remote?.createdAt ?: createdAt,
+  createdAt = remote?.createdAt ?: createdAt.toString(),
 )
 
 private fun RecordingDto.withLocal(local: LocalNote): RecordingDto = copy(
@@ -1150,5 +1172,6 @@ private fun RecordingDto.withLocal(local: LocalNote): RecordingDto = copy(
   summary = summary ?: local.summary,
   mindmap = mindmap ?: local.mindmap,
   transcript = transcript?.takeIf { it.isNotEmpty() } ?: local.transcript,
-  createdAt = createdAt ?: local.createdAt,
+  createdAt = createdAt ?: local.createdAt.toString(),
 )
+
