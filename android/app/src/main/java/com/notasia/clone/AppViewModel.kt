@@ -1050,52 +1050,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
       ?: IllegalStateException("La transcripción está tardando demasiado. Revisá la nota más tarde.")
   }
 
-  private fun merge(locals: List<LocalNote>, server: List<RecordingDto>): List<RecordingDto> {
-    val byServer = server.filter { it.id != null }.associateBy { it.id!! }
-    val used = mutableSetOf<String>()
-    val out = mutableListOf<RecordingDto>()
-
-    for (local in locals) {
-      val remote = local.serverId?.let { byServer[it] }
-      if (remote != null) {
-        used.add(remote.id!!)
-        out.add(remote.withLocal(local))
-      } else {
-        out.add(local.toDto(null))
-      }
-    }
-    for (remote in server) {
-      if (remote.id != null && !used.contains(remote.id)) out.add(remote)
-    }
-    return out
-  }
-
-  private fun LocalNote.toDto(remote: RecordingDto?): RecordingDto = RecordingDto(
-    id = remote?.id ?: localId,
-    title = remote?.title?.takeIf { it.isNotBlank() } ?: title,
-    status = remote?.status ?: status,
-    error = remote?.error ?: error,
-    audioPath = remote?.audioPath,
-    summary = remote?.summary ?: summary,
-    mindmap = remote?.mindmap ?: mindmap,
-    transcript = remote?.transcript?.takeIf { it.isNotEmpty() } ?: transcript,
-    localId = localId,
-    serverId = remote?.id ?: serverId,
-    hasLocalAudio = audioFile?.let { File(it).exists() } == true,
-  )
-
-  private fun RecordingDto.withLocal(local: LocalNote): RecordingDto = copy(
-    localId = local.localId,
-    serverId = id,
-    hasLocalAudio = local.audioFile?.let { File(it).exists() } == true,
-    title = title?.takeIf { it.isNotBlank() } ?: local.title,
-    status = status ?: local.status,
-    error = if (!summary.isNullOrBlank()) null else (error ?: local.error),
-    summary = summary ?: local.summary,
-    mindmap = mindmap ?: local.mindmap,
-    transcript = transcript?.takeIf { it.isNotEmpty() } ?: local.transcript,
-  )
-
   private fun handleGone(e: Exception): Boolean {
     if (e is HttpException && e.code() == 404) {
       close()
@@ -1144,3 +1098,57 @@ fun friendly(e: Exception): String =
  * pegado para siempre (nadie lo limpia), así que va solo al banner.
  */
 fun shouldPersistAnalyzeError(serverId: String?): Boolean = serverId != null
+
+/**
+ * Merge de la lista del teléfono con la del servidor, ordenado por fecha
+ * descendente. Sin el orden, las notas que sólo viven en el servidor (creadas
+ * en la web) quedaban DESPUÉS de todas las locales — la más nueva (una
+ * importada hace minutos) aparecía al final de la lista y "no se veía".
+ */
+internal fun merge(locals: List<LocalNote>, server: List<RecordingDto>): List<RecordingDto> {
+  val byServer = server.filter { it.id != null }.associateBy { it.id!! }
+  val used = mutableSetOf<String>()
+  val out = mutableListOf<RecordingDto>()
+
+  for (local in locals) {
+    val remote = local.serverId?.let { byServer[it] }
+    if (remote != null) {
+      used.add(remote.id!!)
+      out.add(remote.withLocal(local))
+    } else {
+      out.add(local.toDto(null))
+    }
+  }
+  for (remote in server) {
+    if (remote.id != null && !used.contains(remote.id)) out.add(remote)
+  }
+  return out.sortedByDescending { it.createdAt ?: 0L }
+}
+
+private fun LocalNote.toDto(remote: RecordingDto?): RecordingDto = RecordingDto(
+  id = remote?.id ?: localId,
+  title = remote?.title?.takeIf { it.isNotBlank() } ?: title,
+  status = remote?.status ?: status,
+  error = remote?.error ?: error,
+  audioPath = remote?.audioPath,
+  summary = remote?.summary ?: summary,
+  mindmap = remote?.mindmap ?: mindmap,
+  transcript = remote?.transcript?.takeIf { it.isNotEmpty() } ?: transcript,
+  localId = localId,
+  serverId = remote?.id ?: serverId,
+  hasLocalAudio = audioFile?.let { File(it).exists() } == true,
+  createdAt = remote?.createdAt ?: createdAt,
+)
+
+private fun RecordingDto.withLocal(local: LocalNote): RecordingDto = copy(
+  localId = local.localId,
+  serverId = id,
+  hasLocalAudio = local.audioFile?.let { File(it).exists() } == true,
+  title = title?.takeIf { it.isNotBlank() } ?: local.title,
+  status = status ?: local.status,
+  error = if (!summary.isNullOrBlank()) null else (error ?: local.error),
+  summary = summary ?: local.summary,
+  mindmap = mindmap ?: local.mindmap,
+  transcript = transcript?.takeIf { it.isNotEmpty() } ?: local.transcript,
+  createdAt = createdAt ?: local.createdAt,
+)

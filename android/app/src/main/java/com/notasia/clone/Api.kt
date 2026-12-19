@@ -34,6 +34,8 @@ data class RecordingDto(
   val summary: String? = null,
   val mindmap: MindmapDto? = null,
   val transcript: List<SegmentDto>? = null,
+  // El backend lo envía (docs/API.md) y lo usa el merge para ordenar la lista.
+  val createdAt: Long? = null,
   // Campos locales: no vienen del backend, los completa la app al mezclar
   // la nota del servidor con su copia en el teléfono.
   val localId: String? = null,
